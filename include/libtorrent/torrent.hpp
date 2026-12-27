@@ -48,6 +48,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 #include <vector>
 #include <set>
+#include <map>
+#include <chrono>
 #include <list>
 #include <deque>
 #include <limits> // for numeric_limits
@@ -155,6 +157,47 @@ namespace libtorrent {
 #endif
 		bool operator<(time_critical_piece const& rhs) const
 		{ return deadline < rhs.deadline; }
+	};
+#endif // TORRENT_DISABLE_STREAMING
+
+#ifndef TORRENT_DISABLE_STREAMING
+	// bookkeeping used to stop the time-critical picker from endlessly
+	// replacing the same slow block owner (replacement churn)
+	struct busy_replacement_history
+	{
+		static std::chrono::seconds block_cooldown() { return std::chrono::seconds(5); }
+		static std::chrono::seconds peer_cooldown() { return std::chrono::seconds(5); }
+
+		std::map<piece_block, time_point> block_replaced_at;
+		std::map<peer_connection const*, time_point> peer_demoted_at;
+
+		bool block_recently_replaced(piece_block const b, time_point const now) const
+		{
+			auto const it = block_replaced_at.find(b);
+			return it != block_replaced_at.end() && now - it->second < block_cooldown();
+		}
+
+		bool peer_recently_demoted(peer_connection const* p, time_point const now) const
+		{
+			auto const it = peer_demoted_at.find(p);
+			return it != peer_demoted_at.end() && now - it->second < peer_cooldown();
+		}
+
+		void record(piece_block const b, peer_connection const* old_owner, time_point const now)
+		{
+			block_replaced_at[b] = now;
+			peer_demoted_at[old_owner] = now;
+			for (auto it = block_replaced_at.begin(); it != block_replaced_at.end(); )
+			{
+				if (now - it->second >= block_cooldown()) it = block_replaced_at.erase(it);
+				else ++it;
+			}
+			for (auto it = peer_demoted_at.begin(); it != peer_demoted_at.end(); )
+			{
+				if (now - it->second >= peer_cooldown()) it = peer_demoted_at.erase(it);
+				else ++it;
+			}
+		}
 	};
 #endif // TORRENT_DISABLE_STREAMING
 
@@ -303,6 +346,7 @@ namespace libtorrent {
 
 		// set to true when this torrent may not download anything
 		bool m_upload_mode:1;
+
 
 		// this is set to false as long as the connections
 		// of this torrent haven't been initialized. If we
@@ -467,7 +511,6 @@ namespace libtorrent {
 
 		torrent_flags_t flags() const;
 		void set_flags(torrent_flags_t flags, torrent_flags_t mask);
-
 		void set_upload_mode(bool b);
 		bool upload_mode() const { return m_upload_mode || m_graceful_pause_mode; }
 		bool is_upload_only() const { return is_finished() || upload_mode(); }
@@ -1429,6 +1472,9 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_STREAMING
 		// this list is sorted by time_critical_piece::deadline
 		std::vector<time_critical_piece> m_time_critical_pieces;
+
+		// cooldown state for busy-block slow-peer replacement
+		busy_replacement_history m_busy_history;
 #endif
 
 		std::string m_trackerid;

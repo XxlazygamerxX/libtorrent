@@ -42,6 +42,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <functional>
 #include <cstdint>
 
+#include <iostream>
+
 #include "libtorrent/aux_/disable_warnings_push.hpp"
 #include <boost/logic/tribool.hpp>
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
@@ -3627,6 +3629,24 @@ namespace libtorrent {
 #endif
 			return false;
 		}
+		// Enforce the maximum of two owners for busy blocks
+		// while time-critical streaming is active.
+		//
+		// This is the final admission check, immediately before
+		// mark_as_downloading() increments the picker owner count.
+		if ((flags & busy)
+			&& t->num_time_critical_pieces() > 0
+			&& t->picker().num_peers(block) >= 2)
+		{
+		#ifndef TORRENT_DISABLE_LOGGING
+			peer_log(peer_log_alert::info, "PIECE_PICKER"
+				, "not_picking: %d,%d duplicate owner limit reached (%d)"
+				, static_cast<int>(block.piece_index)
+				, block.block_index
+				, t->picker().num_peers(block));
+		#endif
+			return false;
+		}
 
 		if ((flags & busy) && !(flags & time_critical))
 		{
@@ -4039,14 +4059,26 @@ namespace libtorrent {
 			|| t->state() == torrent_status::downloading_metadata)
 			return;
 
-		if (int(m_download_queue.size()) >= m_desired_queue_size
+		auto active_download_requests = [this]()
+		{
+			return int(std::count_if(
+				m_download_queue.begin(),
+				m_download_queue.end(),
+				[](pending_block const& pb)
+				{
+					return !pb.timed_out && !pb.not_wanted;
+				}));
+		};
+
+		if (active_download_requests() >= m_desired_queue_size
 			|| t->upload_mode()) return;
 
-		bool const empty_download_queue = m_download_queue.empty();
+		bool const empty_download_queue =
+			active_download_requests() == 0;
 
 		while (!m_request_queue.empty()
-			&& (int(m_download_queue.size()) < m_desired_queue_size
-				|| m_queued_time_critical > 0))
+				&& (active_download_requests() < m_desired_queue_size
+					|| m_queued_time_critical > 0))
 		{
 			pending_block block = m_request_queue.front();
 
@@ -4057,6 +4089,15 @@ namespace libtorrent {
 			// so we don't have to worry about invariants getting
 			// out of sync with it
 			if (!t->has_picker()) continue;
+			piece_picker::downloading_piece trace_state;
+			t->picker().piece_info(block.block.piece_index, trace_state);
+
+			int const trace_total =
+				t->picker().blocks_in_piece(block.block.piece_index);
+
+			bool const trace_block =
+				trace_state.finished >= trace_total - 4;
+
 
 			// this can happen if a block times out, is re-requested and
 			// then arrives "unexpectedly"
@@ -4133,11 +4174,17 @@ namespace libtorrent {
 			for (auto const& e : m_extensions)
 			{
 				handled = e->write_request(r);
-				if (handled) break;
+				if (handled)
+				{
+					break;
+				}
 			}
-			if (is_disconnecting()) return;
+			if (is_disconnecting())
+			{
+				return;
+			}
 			if (!handled)
-#endif
+			#endif
 			{
 				write_request(r);
 				m_last_request.set(m_connect, aux::time_now());
@@ -5132,7 +5179,8 @@ namespace libtorrent {
 		fill_send_buffer();
 	}
 
-	void peer_connection::snub_peer()
+
+void peer_connection::snub_peer()
 	{
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
@@ -5140,42 +5188,140 @@ namespace libtorrent {
 		std::shared_ptr<torrent> t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
+
+
 		if (!m_snubbed)
 		{
 			m_snubbed = true;
 			m_slow_start = false;
+
 			if (t->alerts().should_post<peer_snubbed_alert>())
 			{
-				t->alerts().emplace_alert<peer_snubbed_alert>(t->get_handle()
-					, m_remote, m_peer_id);
+				t->alerts().emplace_alert<peer_snubbed_alert>(
+					t->get_handle(), m_remote, m_peer_id);
 			}
 		}
+
 		m_desired_queue_size = 1;
 
-		if (on_parole()) return;
+		if (on_parole())
+		{
+			std::cout
+				<< "[SNUB_EXIT]"
+				<< " peer=" << static_cast<void*>(this)
+				<< " reason=on_parole"
+				<< '\n';
+			return;
+		}
 
-		if (!t->has_picker()) return;
+		if (!t->has_picker())
+		{
+			std::cout
+				<< "[SNUB_EXIT]"
+				<< " peer=" << static_cast<void*>(this)
+				<< " reason=no_picker"
+				<< '\n';
+			return;
+		}
+
 		piece_picker& picker = t->picker();
 
-		// first, if we have any unsent requests, just
-		// wipe those out
+		// A peer that started a PIECE message and then went silent keeps
+		// m_receiving_block set. That block can never be released below
+		// ("do not release a block whose PIECE message is already arriving"),
+		// and the picker still counts this peer as its owner, so the piece
+		// cannot finish until the peer does. m_last_piece cannot be used to
+		// detect this, because send_block_requests() (called at the end of
+		// every snub) resets it. m_requested is reset only when a block
+		// completes, so it measures "time since this peer last delivered".
+		// Dropping the peer releases all of its requests to the picker at once
+		// (stock libtorrent would only do that after peer_timeout, 120 s).
+		{
+			constexpr int stalled_receive_seconds = 15;
+
+			time_point const stall_now = aux::time_now();
+
+			if (m_receiving_block != piece_block::invalid
+				&& stall_now - m_requested.get(m_connect)
+					> seconds(stalled_receive_seconds)
+				&& can_disconnect(errors::timed_out))
+			{
+				std::cout
+					<< "[SNUB_DISCONNECT_STALLED]"
+					<< " peer=" << static_cast<void*>(this)
+					<< " receiving_piece="
+					<< static_cast<int>(m_receiving_block.piece_index)
+					<< " receiving_block=" << m_receiving_block.block_index
+					<< " dq=" << m_download_queue.size()
+					<< " silent_for="
+					<< total_seconds(stall_now - m_requested.get(m_connect))
+					<< "s"
+					<< '\n';
+
+				disconnect(errors::timed_out, operation_t::bittorrent);
+				return;
+			}
+		}
+
+		// Abort all unsent requests.
 		while (!m_request_queue.empty())
 		{
-			t->picker().abort_download(m_request_queue.back().block, peer_info_struct());
+			pending_block const& pb = m_request_queue.back();
+
+			std::cout
+				<< "[SNUB_ABORT_RQ]"
+				<< " peer=" << static_cast<void*>(this)
+				<< " piece=" << static_cast<int>(pb.block.piece_index)
+				<< " block=" << pb.block.block_index
+				<< '\n';
+
+			picker.abort_download(pb.block, peer_info_struct());
 			m_request_queue.pop_back();
 		}
+
 		m_queued_time_critical = 0;
 
 		TORRENT_ASSERT(!m_download_queue.empty());
 
-		// time out the last request eligible
-		// block in the queue
+		// Find the last active request that is not currently being received.
 		int i = int(m_download_queue.size()) - 1;
+
 		for (; i >= 0; --i)
 		{
-			if (!m_download_queue[i].timed_out
-				&& !m_download_queue[i].not_wanted)
-				break;
+			pending_block const& candidate = m_download_queue[i];
+
+			if (candidate.timed_out || candidate.not_wanted)
+				continue;
+
+			// Do not release a block whose PIECE message is already arriving.
+			if (candidate.block == m_receiving_block)
+				continue;
+
+			break;
+		}
+
+		if (i < 0)
+		{
+			std::cout
+				<< "[SNUB_NO_ELIGIBLE]"
+				<< " peer=" << static_cast<void*>(this)
+				<< " dq=" << m_download_queue.size();
+
+			for (int j = 0; j < int(m_download_queue.size()); ++j)
+			{
+				pending_block const& pb = m_download_queue[j];
+
+				std::cout
+					<< " [" << j
+					<< ":piece=" << static_cast<int>(pb.block.piece_index)
+					<< ",block=" << pb.block.block_index
+					<< ",timed_out=" << pb.timed_out
+					<< ",not_wanted=" << pb.not_wanted
+					<< ",busy=" << pb.busy
+					<< "]";
+			}
+
+			std::cout << '\n';
 		}
 
 		if (i >= 0)
@@ -5183,17 +5329,33 @@ namespace libtorrent {
 			pending_block& qe = m_download_queue[i];
 			piece_block const r = qe.block;
 
-			// only cancel a request if it blocks the piece from being completed
-			// (i.e. no free blocks to request from it)
 			piece_picker::downloading_piece p;
-			picker.piece_info(qe.block.piece_index, p);
-			int const free_blocks = picker.blocks_in_piece(qe.block.piece_index)
-				- p.finished - p.writing - p.requested;
+			picker.piece_info(r.piece_index, p);
 
-			// if there are still blocks available for other peers to pick, we're
-			// still not holding up the completion of the piece and there's no
-			// need to cancel the requests. For more information, see:
-			// http://blog.libtorrent.org/2011/11/block-request-time-outs/
+			int const total = picker.blocks_in_piece(r.piece_index);
+
+			int const free_blocks =
+				total - p.finished - p.writing - p.requested;
+
+			std::cout
+				<< "[SNUB_TIMEOUT]"
+				<< " peer=" << static_cast<void*>(this)
+				<< " piece=" << static_cast<int>(r.piece_index)
+				<< " block=" << r.block_index
+				<< " finished=" << p.finished
+				<< " requested=" << p.requested
+				<< " writing=" << p.writing
+				<< " total=" << total
+				<< " free=" << free_blocks
+				<< " dq=" << m_download_queue.size()
+				<< " rq=" << m_request_queue.size()
+				<< " timed_out=" << qe.timed_out
+				<< " not_wanted=" << qe.not_wanted
+				<< " request_timeout=" << request_timeout()
+				<< '\n';
+
+			// If other blocks are still available for other peers,
+			// retain this request.
 			if (free_blocks > 0)
 			{
 				send_block_requests();
@@ -5202,28 +5364,73 @@ namespace libtorrent {
 
 			if (t->alerts().should_post<block_timeout_alert>())
 			{
-				t->alerts().emplace_alert<block_timeout_alert>(t->get_handle()
-					, remote(), pid(), qe.block.block_index
-					, qe.block.piece_index);
+				t->alerts().emplace_alert<block_timeout_alert>(
+					t->get_handle(), remote(), pid(),
+					r.block_index, r.piece_index);
 			}
 
-			// request a new block before removing the previous
-			// one, in order to prevent it from
-			// picking the same block again, stalling the
-			// same piece indefinitely.
-			m_desired_queue_size = 2;
-			if (request_a_block(*t, *this))
-				m_counters.inc_stats_counter(counters::snubbed_piece_picks);
-
-			// the block we just picked (potentially)
-			// hasn't been put in m_download_queue yet.
-			// it's in m_request_queue and will be sent
-			// once send_block_requests_impl() is called.
-
-			m_desired_queue_size = 1;
+			// Release the old request but retain its queue entry
+			// so that a late response can still be identified.
+			piece_picker::downloading_piece before;
+			picker.piece_info(r.piece_index, before);
 
 			qe.timed_out = true;
 			picker.abort_download(r, peer_info_struct());
+
+			piece_picker::downloading_piece after;
+			picker.piece_info(r.piece_index, after);
+
+			std::cout
+				<< "[SNUB_RELEASE]"
+				<< " peer=" << static_cast<void*>(this)
+				<< " piece=" << static_cast<int>(r.piece_index)
+				<< " block=" << r.block_index
+				<< " before_requested=" << before.requested
+				<< " after_requested=" << after.requested
+				<< " before_finished=" << before.finished
+				<< " after_finished=" << after.finished
+				<< " before_writing=" << before.writing
+				<< " after_writing=" << after.writing
+				<< " timed_out=" << qe.timed_out
+				<< '\n';
+
+			// Count remaining active requests.
+			int active_requests = 0;
+
+			for (pending_block const& pb : m_download_queue)
+			{
+				if (!pb.timed_out && !pb.not_wanted)
+					++active_requests;
+			}
+
+			// Temporarily allow exactly one additional request.
+			// The timed-out entry remains in the queue, preventing
+			// request_a_block() from selecting the same block again.
+			m_desired_queue_size =
+				static_cast<decltype(m_desired_queue_size)>(
+					active_requests + 1);
+
+			bool const replacement_picked =
+				request_a_block(*t, *this);
+
+			if (replacement_picked)
+			{
+				m_counters.inc_stats_counter(
+					counters::snubbed_piece_picks);
+			}
+
+			std::cout
+				<< "[SNUB_REPLACEMENT]"
+				<< " peer=" << static_cast<void*>(this)
+				<< " old_piece=" << static_cast<int>(r.piece_index)
+				<< " old_block=" << r.block_index
+				<< " active_requests=" << active_requests
+				<< " picked=" << replacement_picked
+				<< " rq=" << m_request_queue.size()
+				<< '\n';
+
+			// Restore the normal snubbed-peer queue limit.
+			m_desired_queue_size = 1;
 		}
 
 		send_block_requests();

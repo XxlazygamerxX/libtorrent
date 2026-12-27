@@ -64,6 +64,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <limits> // for numeric_limits
 #include <cstdio> // for snprintf
 #include <functional>
+#include <iostream>
 
 #include "libtorrent/torrent.hpp"
 #include "libtorrent/torrent_handle.hpp"
@@ -10885,13 +10886,133 @@ namespace {
 		int index;
 		bool operator<(busy_block_t const& rhs) const { return peers < rhs.peers; }
 	};
+	bool should_duplicate_busy_block(
+		piece_block const block
+		, peer_connection const& candidate
+		, aux::vector<peer_connection*> const& all_peers
+		, peer_connection*& owner_to_replace
+		, busy_replacement_history const& history
+		, time_point const now)
+	{
+		owner_to_replace = nullptr;
+
+		// Never request the same block twice from the candidate.
+		auto const& candidate_dq = candidate.download_queue();
+		auto const candidate_dq_it = std::find_if(
+			candidate_dq.begin(), candidate_dq.end(), aux::has_block(block));
+
+		if (candidate_dq_it != candidate_dq.end())
+			return false;
+
+		auto const& candidate_rq = candidate.request_queue();
+		auto const candidate_rq_it = std::find_if(
+			candidate_rq.begin(), candidate_rq.end(), aux::has_block(block));
+
+		if (candidate_rq_it != candidate_rq.end())
+			return false;
+
+		int slowest_owner_eta_ms = 0;
+		int active_owner_count = 0;
+		peer_connection* slowest_owner = nullptr;
+
+		for (peer_connection* owner : all_peers)
+		{
+			if (owner == &candidate)
+				continue;
+
+			// Check requests already sent to this peer.
+			auto const& dq = owner->download_queue();
+			auto const dq_it = std::find_if(
+				dq.begin(), dq.end(), aux::has_block(block));
+
+			bool owns_block = dq_it != dq.end()
+				&& !dq_it->not_wanted
+				&& !dq_it->timed_out;
+
+			// Also account for requests queued but not yet sent.
+			if (!owns_block)
+			{
+				auto const& rq = owner->request_queue();
+				auto const rq_it = std::find_if(
+					rq.begin(), rq.end(), aux::has_block(block));
+
+				owns_block = rq_it != rq.end()
+					&& !rq_it->not_wanted
+					&& !rq_it->timed_out;
+			}
+
+			if (!owns_block)
+				continue;
+
+			++active_owner_count;
+
+			// Don't duplicate or replace an owner already receiving this block.
+			auto const progress = owner->downloading_piece_progress();
+
+			if (progress.piece_index == block.piece_index
+				&& progress.block_index == block.block_index)
+			{
+				return false;
+			}
+
+			// The block is already in this owner's queue, so measure the
+			// queue as it is. Passing 16 KiB here would count the block twice.
+			int const owner_eta_ms = int(total_milliseconds(
+				owner->download_queue_time()));
+
+			if (owner_eta_ms >= slowest_owner_eta_ms)
+			{
+				slowest_owner_eta_ms = owner_eta_ms;
+				slowest_owner = owner;
+			}
+		}
+
+		// No active owner: preserve the existing timeout-based behaviour.
+		if (active_owner_count == 0)
+			return true;
+
+		// We only support one or two existing active owners.
+		if (active_owner_count > 2)
+			return false;
+
+		// A peer that just lost a block should not immediately take one back.
+		if (history.peer_recently_demoted(&candidate, now))
+			return false;
+
+		// The candidate does not have the block yet, so here the extra
+		// 16 KiB is correct: it is the time to finish this block too.
+		int const candidate_eta_ms = int(total_milliseconds(
+			candidate.download_queue_time(16 * 1024)));
+
+		// Candidate must be estimated to finish in less than
+		// half the time of the slowest existing owner.
+		if (candidate_eta_ms * 2 >= slowest_owner_eta_ms)
+			return false;
+
+		if (active_owner_count == 2)
+		{
+			// Replacing is more disruptive than adding a second owner,
+			// so allow it only once per block per cooldown.
+			if (history.block_recently_replaced(block, now))
+				return false;
+
+			owner_to_replace = slowest_owner;
+		}
+
+		return true;
+	}
+
 
 	void pick_busy_blocks(piece_picker const* picker
 		, piece_index_t const piece
 		, int const blocks_in_piece
 		, int const timed_out
+		, peer_connection const& candidate
+		, aux::vector<peer_connection*> const& all_peers
 		, std::vector<piece_block>& interesting_blocks
-		, piece_picker::downloading_piece const& pi)
+		, piece_picker::downloading_piece const& pi
+		, busy_replacement_history const& history
+		, time_point const now)
 	{
 		// if there aren't any free blocks in the piece, and the piece is
 		// old enough, we may switch into busy mode for this piece. In this
@@ -10901,7 +11022,7 @@ namespace {
 		// in "busy-mode"
 		TORRENT_ALLOCA(busy_blocks, busy_block_t, blocks_in_piece);
 		int busy_count = 0;
-
+		//int const max_block_owners = 2;
 		// pick busy blocks from the piece
 		int idx = -1;
 		for (auto const& info : picker->blocks_for_piece(pi))
@@ -10911,13 +11032,30 @@ namespace {
 			// and we're still waiting for them
 			if (info.state != piece_picker::block_info::state_requested)
 				continue;
-
 			piece_block b(piece, idx);
 
-			// only allow a single additional request per block, in order
-			// to spread it out evenly across all stalled blocks
-			if (int(info.num_peers) > timed_out)
+			// Determine whether this candidate is eligible and whether
+			// an existing owner needs to be replaced.
+			peer_connection* owner_to_replace = nullptr;
+
+			if (!should_duplicate_busy_block(
+					b, candidate, all_peers, owner_to_replace, history, now))
+			{
 				continue;
+			}
+
+			// Enforce the two-owner limit.
+			// A block already having two owners is eligible only when
+			// we have identified one of those owners for replacement.
+			if (info.num_peers >= 2)
+			{
+				if (info.num_peers != 2 || owner_to_replace == nullptr)
+					continue;
+			}
+			else if (owner_to_replace != nullptr)
+			{
+				continue;
+			}
 
 			busy_blocks[busy_count].peers = info.num_peers;
 			busy_blocks[busy_count].index = idx;
@@ -10944,13 +11082,15 @@ namespace {
 	}
 
 	void pick_time_critical_block(std::vector<peer_connection*>& peers
+		, aux::vector<peer_connection*> const& all_peers
 		, std::vector<peer_connection*>& ignore_peers
 		, std::set<peer_connection*>& peers_with_requests
 		, piece_picker::downloading_piece const& pi
 		, time_critical_piece* i
 		, piece_picker const* picker
 		, int const blocks_in_piece
-		, int const timed_out)
+		, int const timed_out
+		, busy_replacement_history& history)
 	{
 		std::vector<piece_block> interesting_blocks;
 		std::vector<piece_block> backup1;
@@ -11030,7 +11170,7 @@ namespace {
 #endif
 
 				pick_busy_blocks(picker, i->piece, blocks_in_piece, timed_out
-					, interesting_blocks, pi);
+					, c, all_peers, interesting_blocks, pi, history, now);
 			}
 
 			// we can't pick anything from this piece, we're done with it.
@@ -11092,13 +11232,91 @@ namespace {
 			}
 			else
 			{
+				peer_connection* owner_to_replace = nullptr;
+
+				if (busy_mode)
+				{
+					if (!should_duplicate_busy_block(
+							b, c, all_peers, owner_to_replace, history, now))
+					{
+						ignore_peers.push_back(*p);
+						peers.erase(p);
+						continue;
+					}
+
+					int const current_owners = picker->num_peers(b);
+
+					if (current_owners >= 2)
+					{
+						// only replace when exactly two owners and we picked one
+						if (current_owners != 2 || owner_to_replace == nullptr)
+						{
+							ignore_peers.push_back(*p);
+							peers.erase(p);
+							continue;
+						}
+					}
+					else if (owner_to_replace != nullptr)
+					{
+						ignore_peers.push_back(*p);
+						peers.erase(p);
+						continue;
+					}
+				}
+
+				// peer_connection::add_request() refuses a busy request once a block
+				// has 2 owners, so the slow owner must be dropped BEFORE we add the
+				// replacement. cancel_request(force) releases the owner slot in the
+				// picker immediately. The block stays requested from the other owner,
+				// so nothing is lost if the add below fails. We record the demotion
+				// right away so a failed add cannot cause an endless cancel loop.
+				if (owner_to_replace != nullptr)
+				{
+					int const owners_before = picker->num_peers(b);
+					std::printf(
+						"[SLOW_PEER_REPLACEMENT_DECISION] piece=%d block=%d old_owner=%p candidate=%p old_eta_ms=%lld candidate_eta_ms=%lld\n",
+						static_cast<int>(b.piece_index),
+						b.block_index,
+						static_cast<void*>(owner_to_replace),
+						static_cast<void*>(&c),
+						static_cast<long long>(owner_to_replace->download_queue_time().count()),
+						static_cast<long long>(c.download_queue_time(16 * 1024).count())
+					);
+					std::fflush(stdout);
+					owner_to_replace->cancel_request(b, true);
+					history.record(b, owner_to_replace, now);
+					std::printf(
+						"[SLOW_PEER_REPLACEMENT] piece=%d block=%d old_owner=%p candidate=%p owners_before=%d owners_after=%d\n",
+						static_cast<int>(b.piece_index),
+						b.block_index,
+						static_cast<void*>(owner_to_replace),
+						static_cast<void*>(&c),
+						owners_before,
+						picker->num_peers(b)
+					);
+					std::fflush(stdout);
+				}
+
 				if (!c.add_request(b, peer_connection::time_critical
 					| (busy_mode ? peer_connection::busy : request_flags_t{})))
 				{
-#if TORRENT_DEBUG_STREAMING > 1
+					if (owner_to_replace != nullptr)
+					{
+						std::printf(
+							"[SLOW_PEER_REPLACEMENT_FAILED] piece=%d block=%d old_owner=%p candidate=%p owners_now=%d\n",
+							static_cast<int>(b.piece_index),
+							b.block_index,
+							static_cast<void*>(owner_to_replace),
+							static_cast<void*>(&c),
+							picker->num_peers(b)
+						);
+						std::fflush(stdout);
+					}
+
+				#if TORRENT_DEBUG_STREAMING > 1
 					std::printf("failed to request block [%d, %d]\n"
 						, b.piece_index, b.block_index);
-#endif
+				#endif
 					ignore_peers.push_back(*p);
 					peers.erase(p);
 					continue;
@@ -11244,8 +11462,14 @@ namespace {
 				// of a piece since we requested the last block, allow
 				// one more request per block
 				if (m_average_piece_time > 0)
+				{
+					int const duplicate_threshold = std::max(
+						int(m_average_piece_time * 3 / 4
+							+ m_piece_time_deviation / 2), 1);
+
 					timed_out = int(total_milliseconds(now - i.last_requested)
-						/ std::max(int(m_average_piece_time + m_piece_time_deviation / 2), 1));
+						/ duplicate_threshold);
+				}
 
 #if TORRENT_DEBUG_STREAMING > 0
 				i.timed_out = timed_out;
@@ -11281,10 +11505,10 @@ namespace {
 			// and sorted. when we issue a request to a peer, its download queue
 			// time will increase and it may need to be bumped in the peers list,
 			// since it's ordered by download queue time
-			pick_time_critical_block(peers, ignore_peers
+			pick_time_critical_block(peers, m_connections, ignore_peers
 				, peers_with_requests
 				, pi, &i, m_picker.get()
-				, blocks_in_piece, timed_out);
+				, blocks_in_piece, timed_out, m_busy_history);
 
 			// put back the peers we ignored into the peer list for the next piece
 			if (!ignore_peers.empty())
