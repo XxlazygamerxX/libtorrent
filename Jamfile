@@ -836,6 +836,7 @@ SOURCES =
 	peer_list
 	proxy_base
 	puff
+	ram_storage
 	random
 	read_resume_data
 	write_resume_data

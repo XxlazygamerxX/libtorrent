@@ -89,3 +89,14 @@ examples/upnp_test
 # binaries in the tests directory
 tools/dht_put
 tools/session_log_alerts
+
+# Custom native build artifacts
+build/
+build-python/
+bindings/python/build/
+
+# Compiled Python extensions
+*.pyd
+
+# Local build environment configuration
+bindings/python/Env Setup.txt

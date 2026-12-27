@@ -56,7 +56,7 @@ namespace libtorrent {
 	constexpr int version_tiny = 13;
 
 	// the libtorrent version in string form
-	constexpr char const* version_str = "2.0.13.0";
+	constexpr char const* version_str = "2.0.13.0-RAM";
 
 	// the git commit of this libtorrent version
 	constexpr std::uint64_t version_revision = 0x4a0dcf5cf;

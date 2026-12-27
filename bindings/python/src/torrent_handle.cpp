@@ -84,8 +84,81 @@ namespace
           ret.append(p);
       return ret;
   }
+    void garbage_collect_wrapper(
+    torrent_handle& h,
+    int keep_from,
+    int keep_to,
+    boost::python::list pinned_list,
+    bool clear_all)
+{
+    std::vector<piece_index_t> pinned;
+
+    if (!clear_all)
+    {
+        int const n =
+            static_cast<int>(boost::python::len(pinned_list));
+
+        pinned.reserve(static_cast<std::size_t>(n));
+
+        for (int i = 0; i < n; ++i)
+        {
+            int const p =
+                boost::python::extract<int>(pinned_list[i]);
+
+            pinned.push_back(piece_index_t(p));
+        }
+    }
+
+    h.garbage_collect(
+        piece_index_t(keep_from),
+        piece_index_t(keep_to),
+        pinned,
+        clear_all
+    );
+}
+
+bytes read_ram_piece_wrapper(
+    torrent_handle& h,
+    int piece,
+    int offset,
+    int size)
+{
+    std::vector<char> buffer(size);
+
+    bool const success = h.read_ram_piece(
+        piece_index_t(piece),
+        offset,
+        span<char>(buffer.data(), buffer.size()));
+
+    if (!success)
+        return bytes();
+
+    return bytes(buffer.data(), buffer.size());
+}
+
+bool wait_ram_piece_wrapper(
+    torrent_handle& h,
+    int piece,
+    int timeout_ms)
+{
+    bool result;
+
+    {
+        allow_threading_guard guard; //GilRelease
+
+        result = h.wait_ram_piece(
+            piece_index_t(piece),
+            timeout_ms
+        );
+    } // GIL is reacquired here
+
+    return result;
+}
+
+
 
 } // namespace unnamed
+
 
 list file_progress(torrent_handle& handle, file_progress_flags_t const flags)
 {
@@ -555,6 +628,10 @@ void bind_torrent_handle()
         .def("set_max_connections", &torrent_handle::set_max_connections)
         .def("max_connections", _(&torrent_handle::max_connections))
         .def("move_storage", _(move_storage0), (arg("path"), arg("flags") = move_flags_t::always_replace_files))
+        .def("garbage_collect",&garbage_collect_wrapper,(boost::python::arg("keep_from") = 0,boost::python::arg("keep_to") = 0,boost::python::arg("pinned_list") = boost::python::list(),boost::python::arg("clear_all") = false))
+        .def("have_ram_piece",&torrent_handle::have_ram_piece)
+        .def("wait_ram_piece",&wait_ram_piece_wrapper,(boost::python::arg("piece"),boost::python::arg("timeout_ms")))
+        .def("read_ram_piece",&read_ram_piece_wrapper,(arg("piece"),arg("offset") = 0, arg("size")))
         .def("info_hash", _(&torrent_handle::info_hash))
         .def("info_hashes", _(&torrent_handle::info_hashes))
         .def("force_recheck", _(&torrent_handle::force_recheck))

@@ -320,6 +320,27 @@ namespace aux {
 		// to disk, and false otherwise.
 		bool have_piece(piece_index_t piece) const;
 
+		// Returns true if this piece is in ram
+		// and false otherwise.
+		bool have_ram_piece(piece_index_t piece) const;
+		
+		// used to free space in ram for pieces no longer neccessery
+		void garbage_collect(
+			piece_index_t keep_from,
+			piece_index_t keep_to,
+			std::vector<piece_index_t> const& pinned,
+			bool clear_all = false) const;
+		// Waits for the piece to become complete in RAM.
+		// Returns true if ready, false on timeout.
+		bool wait_ram_piece(
+			piece_index_t piece,
+			int timeout_ms = 2000) const;
+
+		bool read_ram_piece(
+		piece_index_t piece,
+		int offset,
+		span<char> buffer);
+
 #if TORRENT_ABI_VERSION == 1
 		// internal
 		TORRENT_DEPRECATED

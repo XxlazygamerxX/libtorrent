@@ -39,6 +39,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
 
 #include "libtorrent/mmap_storage.hpp"
+#include "libtorrent/ram_storage.hpp"
 #include "libtorrent/mmap_disk_io.hpp"
 #include "libtorrent/disk_buffer_holder.hpp"
 #include "libtorrent/aux_/throw.hpp"
@@ -77,6 +78,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <functional>
 #include <condition_variable>
+#include <iostream>
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"
 #include <boost/variant/get.hpp>
@@ -293,6 +295,22 @@ private:
 	void immediate_execute();
 	void abort_jobs();
 	void abort_hash_jobs(storage_index_t storage);
+	std::shared_ptr<ram_storage> get_ram_storage(
+    storage_index_t storage) override;
+	std::vector<piece_index_t> garbage_collect(
+		storage_index_t storage,
+		piece_index_t keep_from,
+		piece_index_t keep_to,
+		std::vector<piece_index_t> const& pinned,
+		bool clear_all) override;
+	bool have_ram_piece(
+		storage_index_t storage,
+		piece_index_t piece) const override;
+	bool read_ram_piece(
+		storage_index_t storage,
+		piece_index_t piece,
+		int offset,
+		span<char> buffer);
 
 	// returns the maximum number of threads
 	// the actual number of threads may be less
@@ -411,13 +429,76 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 		TORRENT_ASSERT(params.files.is_valid());
 
 		storage_index_t const idx = m_free_slots.new_index(m_torrents.end_index());
-		auto storage = std::make_shared<mmap_storage>(params, m_file_pool);
+		std::cout << "\n[RAM_LIBTORRENT] Creating ram_storage\n" << std::endl;
+		auto storage = std::make_shared<ram_storage>(params, m_file_pool);
+		std::cout << "\n[RAM_LIBTORRENT] Created ram_storage\n" << std::endl;
 		storage->set_storage_index(idx);
 		storage->set_owner(owner);
 		if (idx == m_torrents.end_index())
 			m_torrents.emplace_back(std::move(storage));
 		else m_torrents[idx] = std::move(storage);
 		return storage_holder(idx, *this);
+	}
+	
+	std::shared_ptr<ram_storage> mmap_disk_io::get_ram_storage(
+    storage_index_t const storage)
+	{
+		TORRENT_ASSERT(storage >= storage_index_t{0});
+		TORRENT_ASSERT(storage < m_torrents.end_index());
+		TORRENT_ASSERT(m_torrents[storage] != nullptr);
+
+		return std::dynamic_pointer_cast<ram_storage>(
+			m_torrents[storage]);
+	}
+
+	std::vector<piece_index_t> mmap_disk_io::garbage_collect(
+    storage_index_t const storage,
+    piece_index_t const keep_from,
+    piece_index_t const keep_to,
+    std::vector<piece_index_t> const& pinned,
+    bool const clear_all)
+	{
+		TORRENT_ASSERT(storage >= storage_index_t{0});
+		TORRENT_ASSERT(storage < m_torrents.end_index());
+		TORRENT_ASSERT(m_torrents[storage] != nullptr);
+
+		auto ram = std::dynamic_pointer_cast<ram_storage>(
+			m_torrents[storage]);
+
+		if (!ram) return {};
+
+		return ram->garbage_collect(
+			keep_from,
+			keep_to,
+			pinned,
+			clear_all
+		);
+	}
+
+	bool mmap_disk_io::have_ram_piece(
+    storage_index_t const storage,
+    piece_index_t const piece) const
+	{
+		auto ram = std::dynamic_pointer_cast<ram_storage>(
+			m_torrents[storage]);
+
+		TORRENT_ASSERT(ram);
+
+		return ram && ram->have_ram_piece(piece);
+	}
+
+	bool mmap_disk_io::read_ram_piece(
+    storage_index_t const storage,
+    piece_index_t const piece,
+    int const offset,
+    span<char> buffer)
+	{
+		auto ram = std::dynamic_pointer_cast<ram_storage>(
+			m_torrents[storage]);
+
+		TORRENT_ASSERT(ram);
+
+		return ram && ram->read_ram_piece(piece, offset, buffer);
 	}
 
 	void mmap_disk_io::remove_torrent(storage_index_t const idx)

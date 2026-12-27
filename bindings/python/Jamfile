@@ -254,7 +254,7 @@ rule my-python-extension ( name : sources * : requirements * : default-build * :
 		] ;
 }
 
-my-python-extension libtorrent
+my-python-extension ram_libtorrent
 	: # sources
 	src/module.cpp
 	src/sha1_hash.cpp
@@ -336,7 +336,7 @@ rule python-install-dir ( properties * )
 }
 
 install install_module
-	: libtorrent
+	: ram_libtorrent
 	: <conditional>@python-install-dir
 	<install-type>PYTHON_EXTENSION
 	;
@@ -344,7 +344,7 @@ install install_module
 explicit install_module ;
 
 install stage_module
-	: libtorrent
+	: ram_libtorrent
 	: <location>.
 	<install-type>PYTHON_EXTENSION
 	: <cxxstd>14

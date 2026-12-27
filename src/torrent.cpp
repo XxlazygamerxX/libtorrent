@@ -115,6 +115,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/announce_entry.hpp"
 #include "libtorrent/ssl.hpp"
 #include "libtorrent/aux_/apply_pad_files.hpp"
+#include "libtorrent/ram_storage.hpp"
 
 #ifdef TORRENT_SSL_PEERS
 #include "libtorrent/ssl_stream.hpp"
@@ -8883,6 +8884,77 @@ namespace {
 #endif
 			set_need_save_resume(torrent_handle::if_config_changed);
 		}
+	}
+
+	void torrent::garbage_collect(
+		piece_index_t keep_from,
+		piece_index_t keep_to,
+		std::vector<piece_index_t> const& pinned,
+		bool clear_all)
+	{
+		if (!m_storage) return;
+
+		std::vector<piece_index_t> removed =
+			m_ses.disk_thread().garbage_collect(
+				m_storage,
+				keep_from,
+				keep_to,
+				pinned,
+				clear_all
+			);
+
+		if (!has_picker()) return;
+
+		for (auto p : removed)
+		{
+			if (m_picker->have_piece(p))
+			{
+				m_picker->we_dont_have(p);
+			}
+		}
+
+		if (!removed.empty())
+			update_gauge();
+	}
+
+	bool torrent::have_ram_piece(piece_index_t const piece) const
+	{
+		if (!m_storage)
+			return false;
+
+		return m_ses.disk_thread().have_ram_piece(
+			m_storage,
+			piece);
+	}
+
+	bool torrent::wait_ram_piece(
+    piece_index_t const piece,
+    int const timeout_ms) const
+	{
+		if (!m_storage)
+			return false;
+
+		auto ram = m_ses.disk_thread().get_ram_storage(m_storage);
+
+		if (!ram)
+			return false;
+
+		return ram->wait_ram_piece(piece, timeout_ms);
+	}
+		
+	bool torrent::read_ram_piece(
+    piece_index_t const piece,
+    int const offset,
+    span<char> buffer)
+	{
+		if (!m_storage)
+			return false;
+
+		return m_ses.disk_thread().read_ram_piece(
+			m_storage,
+			piece,
+			offset,
+			buffer);
 	}
 
 	void torrent::on_storage_moved(status_t const status, std::string const& path

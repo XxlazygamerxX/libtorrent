@@ -73,6 +73,7 @@ POSSIBILITY OF SUCH DAMAGE.
 // 	:start-after: -- example begin
 // 	:end-before: // -- example end
 namespace libtorrent {
+	struct ram_storage;
 
 	struct disk_observer;
 	struct counters;
@@ -252,6 +253,39 @@ namespace file_open_mode {
 		// called, that's fine.
 		virtual void async_release_files(storage_index_t storage
 			, std::function<void()> handler = std::function<void()>()) = 0;
+		
+		virtual std::vector<piece_index_t> garbage_collect(
+			storage_index_t storage,
+			piece_index_t keep_from,
+			piece_index_t keep_to,
+			std::vector<piece_index_t> const& pinned,
+			bool clear_all)
+		{
+			return {};
+		}
+		virtual bool have_ram_piece(
+			storage_index_t storage,
+			piece_index_t piece) const 
+		{
+			return false;
+		}
+
+		virtual std::shared_ptr<ram_storage> get_ram_storage(
+			storage_index_t storage)
+		{
+			return {};
+		}
+
+		// disk_interface
+		virtual bool read_ram_piece(
+			storage_index_t storage,
+			piece_index_t piece,
+			int offset,
+			span<char> buffer)
+		{
+			return false;
+		}
+		
 
 		// this is called when torrents are added to validate their resume data
 		// against the files on disk. This function is expected to do a few things:

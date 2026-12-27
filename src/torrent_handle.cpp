@@ -274,6 +274,54 @@ namespace libtorrent {
 	{
 		async_call(&torrent::move_storage, save_path, flags);
 	}
+	void torrent_handle::garbage_collect(
+		piece_index_t keep_from,
+		piece_index_t keep_to,
+		std::vector<piece_index_t> const& pinned,
+		bool clear_all) const
+	{
+		auto t = native_handle();
+
+		if (t)
+			t->garbage_collect(
+				keep_from,
+				keep_to,
+				pinned,
+				clear_all
+			);
+	}
+	bool torrent_handle::have_ram_piece(piece_index_t piece) const
+	{
+		return sync_call_ret<bool>(false, &torrent::have_ram_piece, piece);
+	}
+
+	bool torrent_handle::wait_ram_piece(
+    piece_index_t piece,
+    int timeout_ms) const
+	{
+		auto t = native_handle();
+
+		if (t)
+			return t->wait_ram_piece(
+				piece,
+				timeout_ms
+			);
+
+		return false;
+	}
+	
+	bool torrent_handle::read_ram_piece(
+    piece_index_t piece,
+    int offset,
+    span<char> buffer)
+	{
+		return sync_call_ret<bool>(
+			false,
+			&torrent::read_ram_piece,
+			piece,
+			offset,
+			buffer);
+	}
 
 #if TORRENT_ABI_VERSION == 1
 	void torrent_handle::move_storage(

@@ -101,6 +101,7 @@ set(libtorrent_include_files
 	portmap.hpp
 	proxy_base.hpp
 	puff.hpp
+	ram_storage.hpp
 	random.hpp
 	read_resume_data.hpp
 	request_blocks.hpp
@@ -375,6 +376,7 @@ set(sources
 	proxy_base.cpp
 	proxy_settings.cpp
 	puff.cpp
+	ram_storage.cpp
 	random.cpp
 	read_resume_data.cpp
 	receive_buffer.cpp

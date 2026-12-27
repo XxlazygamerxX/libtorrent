@@ -1159,6 +1159,23 @@ namespace libtorrent {
 		// flags are defined in storage.hpp
 		void move_storage(std::string const& save_path, move_flags_t flags);
 
+		void garbage_collect(
+		piece_index_t keep_from,
+		piece_index_t keep_to,
+		std::vector<piece_index_t> const& pinned = {},
+		bool clear_all = false);
+
+		bool have_ram_piece(piece_index_t piece) const;
+		
+		bool wait_ram_piece(
+		piece_index_t piece,
+		int timeout_ms) const;
+		
+		bool read_ram_piece(
+		piece_index_t piece,
+		int offset,
+		span<char> buffer);
+
 		// renames the file with the given index to the new name
 		// the name may include a directory path
 		// posts alert to indicate success or failure

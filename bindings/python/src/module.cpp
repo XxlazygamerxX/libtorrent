@@ -32,7 +32,7 @@ void bind_create_torrent();
 void bind_error_code();
 void bind_load_torrent();
 
-BOOST_PYTHON_MODULE(libtorrent)
+BOOST_PYTHON_MODULE(ram_libtorrent)
 {
     Py_Initialize();
 
