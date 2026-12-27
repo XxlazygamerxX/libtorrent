@@ -43,6 +43,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <cstdint>
 #include <vector>
+#include <iostream>
 
 namespace libtorrent {
 
@@ -88,8 +89,16 @@ namespace libtorrent {
 		// via normal requests
 		int const desired_queue_size = c.desired_queue_size();
 
+		int active_download_requests = 0;
+
+		for (pending_block const& pb : c.download_queue())
+		{
+			if (!pb.timed_out && !pb.not_wanted)
+				++active_download_requests;
+		}
+
 		int num_requests = desired_queue_size
-			- int(c.download_queue().size())
+			- active_download_requests
 			- int(c.request_queue().size());
 
 #ifndef TORRENT_DISABLE_LOGGING
@@ -183,6 +192,7 @@ namespace libtorrent {
 			, c.picker_options(), suggested, t.num_peers()
 			, ses.stats_counters());
 
+
 #ifndef TORRENT_DISABLE_LOGGING
 		if (t.alerts().should_post<picker_log_alert>()
 			&& !interesting_pieces.empty())
@@ -209,6 +219,7 @@ namespace libtorrent {
 				&& p.get_download_queue_size() < p.num_want_left())
 				|| dq.size() + rq.size() > 0);
 
+
 		// this is filled with an interesting piece
 		// that some other peer is currently downloading
 		piece_block busy_block = piece_block::invalid;
@@ -221,7 +232,16 @@ namespace libtorrent {
 			if (num_block_requests > 0)
 			{
 				// have we picked enough pieces?
-				if (num_requests <= 0) break;
+				if (num_requests <= 0) {
+					break;
+				}
+
+				// In time-critical mode, allow the normal request path
+				// to create at most one duplicate owner.
+				// Further duplication is handled by the streaming scheduler
+				// after its timeout policy permits it.
+				if (time_critical_mode && num_block_requests >= 2)
+					continue;
 
 				// this block is busy. This means all the following blocks
 				// in the interesting_pieces list are busy as well, we might
@@ -229,6 +249,7 @@ namespace libtorrent {
 				if (dont_pick_busy_blocks) break;
 
 				TORRENT_ASSERT(p.num_peers(pb) > 0);
+
 				busy_block = pb;
 				continue;
 			}
@@ -287,8 +308,7 @@ namespace libtorrent {
 		// if we don't have any potential busy blocks to request
 		// or if we already have outstanding requests, don't
 		// pick a busy piece
-		if (busy_block == piece_block::invalid
-			|| dq.size() + rq.size() > 0)
+		if (busy_block == piece_block::invalid)
 		{
 			return true;
 		}
@@ -304,7 +324,25 @@ namespace libtorrent {
 		TORRENT_ASSERT(!p.is_finished(busy_block));
 		TORRENT_ASSERT(p.num_peers(busy_block) > 0);
 
-		c.add_request(busy_block, peer_connection::busy);
+		bool const added = c.add_request(busy_block, peer_connection::busy);
+		if (added)
+		{
+			std::cout
+				<< "[TIME_CRITICAL_DUPLICATE]"
+				<< " piece=" << static_cast<int>(busy_block.piece_index)
+				<< " block=" << busy_block.block_index
+				<< " total_peers=" << p.num_peers(busy_block)
+				<< " peer=" << static_cast<void*>(&c)
+				<< '\n';
+		}
+		else
+		{
+			std::cout
+				<< "[TIME_CRITICAL_DUPLICATE_REJECTED]"
+				<< " piece=" << static_cast<int>(busy_block.piece_index)
+				<< " block=" << busy_block.block_index
+				<< '\n';
+		}
 		return true;
 	}
 
