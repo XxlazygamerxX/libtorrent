@@ -6,6 +6,7 @@ Copyright (c) 2016, Vladimir Golovnev
 Copyright (c) 2017, Alden Torres
 Copyright (c) 2017, 2019, Steven Siloti
 Copyright (c) 2018, d-komarov
+Copyright (c) 2026-2027, Synora contributors
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
